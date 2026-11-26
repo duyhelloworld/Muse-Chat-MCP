@@ -747,7 +747,26 @@ class MuseDriver {
     // images a few seconds after the composer: wait for an assistant image/link before scanning.
     const hasMedia = () => p.locator(`${SELECTORS.assistant} img[src], ${SELECTORS.assistant} video[src], ${SELECTORS.assistant} a[href]`).count()
     for (let t = 0; t < 40 && !(await hasMedia().catch(() => 0)); t++) await sleep(500)
-    const items = await p.locator(SELECTORS.message).evaluateAll((els) =>
+    // A <video> gets its blob src seconds after its poster <img>: one scan sees only the poster and the video
+    // is lost (muse-batch counted media, never saw count grow, reported "no video"). Rescan until stable.
+    let items = [], key = '', calm = 0
+    for (let t = 0; t < 30 && calm < 3; t++) {
+      if (t) await sleep(500)
+      items = await this._scanMedia(p)
+      const k = items.map((m) => m.urls.join(' ')).join('|')
+      calm = k === key ? calm + 1 : 0
+      key = k
+    }
+    const all = [...new Set(items.flatMap((m) => m.urls))]
+    const videoCount = items.reduce((n, m) => n + m.videos, 0)
+    const result = { items, urls: all, count: all.length, videoCount, threadUrl: p.url() }
+    if (download && all.length) result.downloads = await this._downloadMedia(all, dir)
+    if (images) Object.assign(result, await this._mediaImages(all, { maxSize, which, baseline }))
+    return result
+  }
+
+  _scanMedia(p) {
+    return p.locator(SELECTORS.message).evaluateAll((els) =>
       els
         .map((el, index) => {
           const role = el.getAttribute('data-message-role') || ''
@@ -757,15 +776,11 @@ class MuseDriver {
               .filter((u) => u && /^(https?:|blob:)/i.test(u)),
           )]
           const text = (el.innerText || '').replace(/^(You:|User message:|Assistant message:)\s*/i, '').replace(/\s+/g, ' ').trim()
-          return { index, role, text: text.slice(0, 120), urls }
+          const videos = el.querySelectorAll('video[src], video source[src]').length
+          return { index, role, text: text.slice(0, 120), urls, videos }
         })
         .filter((m) => m.urls.length),
     )
-    const all = [...new Set(items.flatMap((m) => m.urls))]
-    const result = { items, urls: all, count: all.length, threadUrl: p.url() }
-    if (download && all.length) result.downloads = await this._downloadMedia(all, dir)
-    if (images) Object.assign(result, await this._mediaImages(all, { maxSize, which, baseline }))
-    return result
   }
 
   /**

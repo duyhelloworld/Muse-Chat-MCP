@@ -262,6 +262,8 @@ async function handleChat(req, res, body) {
     res.end(JSON.stringify({
       id, object: 'chat.completion', created, model,
       choices: [{ index: 0, message, finish_reason: calls && calls.length ? 'tool_calls' : 'stop' }],
+      // The thread THIS request ran in. Asking /muse/media afterwards for the "current" thread races with other callers.
+      muse: { threadUrl: r.threadUrl, ...(r.needsApproval ? { needsApproval: true } : {}) },
       usage: {
         prompt_tokens: approxTokens(prompt),
         completion_tokens: approxTokens(r.reply),

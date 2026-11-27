@@ -754,7 +754,9 @@ class MuseDriver {
       if (t) await sleep(500)
       items = await this._scanMedia(p)
       const k = items.map((m) => m.urls.join(' ')).join('|')
-      calm = k === key ? calm + 1 : 0
+      // An empty list is not "stable": the blob <img> lands ~2 s after the thread paints, and 3 empty
+      // scans (1.5 s) used to end the loop first (muse_media count: 0 on a thread that has the image).
+      calm = k && k === key ? calm + 1 : 0
       key = k
     }
     const all = [...new Set(items.flatMap((m) => m.urls))]

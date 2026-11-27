@@ -113,8 +113,38 @@ async function withLaunchLock(fn) {
   }
   try { return await fn() } finally { try { fs.rmdirSync(LAUNCH_LOCK) } catch {} }
 }
+// macOS: a headless Chrome started from /Applications/Google Chrome.app registers with LaunchServices as
+// "Google Chrome" (com.google.Chrome). Clicking the user's Chrome icon then just activates that windowless
+// Muse instance and the user's own Chrome never opens. So Muse runs a clone of the same app (same version:
+// an older Chrome for Testing cannot read the newer profile and comes up logged out) under its own bundle
+// id, marked background-only. APFS clone (cp -c) costs no disk; rebuilt when the user's Chrome updates.
+const SYSTEM_CHROME_APP = '/Applications/Google Chrome.app'
+const MUSE_CHROME_APP = path.join(__dirname, '.muse-chrome', 'Muse Chrome.app')
+const MUSE_BUNDLE_ID = 'ai.muse.chrome'
+const plistGet = (app, key) => {
+  try { return execFileSync('/usr/libexec/PlistBuddy', ['-c', `Print ${key}`, path.join(app, 'Contents/Info.plist')], { encoding: 'utf8' }).trim() } catch { return null }
+}
+function ensureMuseChromeApp() {
+  const want = plistGet(SYSTEM_CHROME_APP, 'CFBundleShortVersionString')
+  if (!want) throw new Error(`Google Chrome not found at ${SYSTEM_CHROME_APP}`)
+  if (plistGet(MUSE_CHROME_APP, 'CFBundleShortVersionString') === want && plistGet(MUSE_CHROME_APP, 'CFBundleIdentifier') === MUSE_BUNDLE_ID) return
+  const tmp = `${MUSE_CHROME_APP}.building-${process.pid}`
+  fs.rmSync(tmp, { recursive: true, force: true })
+  fs.mkdirSync(path.dirname(MUSE_CHROME_APP), { recursive: true })
+  execFileSync('cp', ['-cR', SYSTEM_CHROME_APP, tmp])
+  const plist = path.join(tmp, 'Contents/Info.plist')
+  execFileSync('/usr/libexec/PlistBuddy', ['-c', `Set CFBundleIdentifier ${MUSE_BUNDLE_ID}`, '-c', 'Set CFBundleName Muse Chrome', plist])
+  try { execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Add LSBackgroundOnly bool true', plist]) } catch {
+    execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Set LSBackgroundOnly true', plist])
+  }
+  execFileSync('xattr', ['-cr', tmp])
+  execFileSync('codesign', ['--force', '--deep', '--sign', '-', tmp], { stdio: 'ignore' })
+  fs.rmSync(MUSE_CHROME_APP, { recursive: true, force: true })
+  fs.renameSync(tmp, MUSE_CHROME_APP)
+}
+const USE_MUSE_CHROME_APP = process.platform === 'darwin' && !process.env.MUSE_CHROME_PATH
 const CHROME_PATH = process.env.MUSE_CHROME_PATH ||
-  (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+  (process.platform === 'darwin' ? path.join(MUSE_CHROME_APP, 'Contents/MacOS/Google Chrome')
     : process.platform === 'win32' ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
       : 'google-chrome')
 // Each call runs in its own tab, so parallel agents never type into or navigate each other's thread.
@@ -313,6 +343,8 @@ class MuseDriver {
       for (const pid of chromePidsOnProfile()) { try { process.kill(pid, 'SIGKILL') } catch {} }
       await sleep(500)
     }
+
+    if (USE_MUSE_CHROME_APP) ensureMuseChromeApp() // under the launch lock: one server builds it
 
     const args = [
       `--user-data-dir=${path.resolve(PROFILE_DIR)}`,

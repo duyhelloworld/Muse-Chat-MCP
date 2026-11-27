@@ -16,7 +16,7 @@
  *   muse_close     - close the browser
  *
  * Config (env):
- *   MUSE_PROFILE_DIR   dedicated Chrome profile (default: ./.muse-profile)
+ *   MUSE_PROFILE_DIR   dedicated Chrome profile (default: ./.muse-profile); its CDP port is derived from it
  *   MUSE_URL           app URL (default https://muse.ai/)
  *   MUSE_HEADLESS=0    show the Chrome window (default: headless; muse_login shows it for sign-in)
  *   MUSE_CHANNEL       chrome | msedge   (default chrome)

@@ -25,7 +25,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { fileURLToPath } from 'node:url'
 import { toPng, dimensions, compare, hashHex, hammingHex, DEFAULT_MAX_SIZE, CHANGED_THRESHOLD_PCT } from './muse-media.mjs'
@@ -66,7 +66,53 @@ const STREAM_QUIET_MS = Number(process.env.MUSE_STREAM_QUIET_MS || 600)
 // Chrome profile can only be opened by one browser. So nobody owns the browser: the first server starts
 // Chrome DETACHED on the profile with a debugging port, and every server (that one included) attaches to
 // it over CDP. A server exiting no longer closes the window under the others.
-const CDP_PORT = Number(process.env.MUSE_CDP_PORT || 9333)
+// The port belongs to the PROFILE: a second profile (e.g. .muse-profile-batch for the bulk shim) on the
+// default port used to start a Chrome that could not bind it, stayed alive headless with no window and no
+// port, and nobody could ever reach or close it - one orphan Chrome per launch race, until the Mac froze.
+const DEFAULT_PROFILE_DIR = path.join(__dirname, '.muse-profile')
+const portForProfile = (dir) => {
+  if (path.resolve(dir) === DEFAULT_PROFILE_DIR) return 9333
+  let h = 0
+  for (const c of path.resolve(dir)) h = (h * 31 + c.charCodeAt(0)) >>> 0
+  return 9334 + (h % 600)
+}
+const CDP_PORT = Number(process.env.MUSE_CDP_PORT || portForProfile(PROFILE_DIR))
+// All muse-servers share one Chrome, so cap the tabs in that browser (each Muse tab is a ~350 MB renderer),
+// not only the tabs of one process.
+const MAX_TABS_TOTAL = Number(process.env.MUSE_MAX_TABS_TOTAL || 6)
+const LAUNCH_LOCK = `${path.resolve(PROFILE_DIR)}.launch.lock`
+const CHROME_START_TIMEOUT_MS = Number(process.env.MUSE_CHROME_START_TIMEOUT_MS || 45000)
+
+/** PIDs of the main Chrome process(es) running on PROFILE_DIR (helpers excluded). */
+function chromePidsOnProfile() {
+  let out = ''
+  try { out = execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', maxBuffer: 16 << 20 }) } catch { return [] }
+  const flag = `--user-data-dir=${path.resolve(PROFILE_DIR)}`
+  return out.split('\n').flatMap((line) => {
+    const m = line.match(/^\s*(\d+)\s+(.*)$/)
+    if (!m) return []
+    const cmd = m[2]
+    if (!(cmd.includes(`${flag} `) || cmd.endsWith(flag))) return []
+    if (/Helper|crashpad/i.test(cmd)) return []
+    return [Number(m[1])]
+  })
+}
+
+/** Cross-process mutex: only one muse-server may start Chrome for a profile at a time. */
+async function withLaunchLock(fn) {
+  const deadline = Date.now() + CHROME_START_TIMEOUT_MS + 15000
+  for (;;) {
+    try { fs.mkdirSync(LAUNCH_LOCK); break } catch (e) {
+      if (e.code !== 'EEXIST') throw e
+      let age = 0
+      try { age = Date.now() - fs.statSync(LAUNCH_LOCK).mtimeMs } catch { continue }
+      if (age > CHROME_START_TIMEOUT_MS + 15000) { try { fs.rmdirSync(LAUNCH_LOCK) } catch {} continue } // holder died
+      if (Date.now() > deadline) throw new Error(`another muse-server is still starting Chrome (${LAUNCH_LOCK})`)
+      await sleep(300)
+    }
+  }
+  try { return await fn() } finally { try { fs.rmdirSync(LAUNCH_LOCK) } catch {} }
+}
 const CHROME_PATH = process.env.MUSE_CHROME_PATH ||
   (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
     : process.platform === 'win32' ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
@@ -156,13 +202,15 @@ class MuseDriver {
         if (i < 0) i = 0
         return this._idle.splice(i, 1)[0]
       }
-      if (this._tabs.size < MAX_TABS) {
+      const openInBrowser = this.ctx ? this.ctx.pages().filter((p) => !p.isClosed()).length : 0
+      if (this._tabs.size < MAX_TABS && (openInBrowser < MAX_TABS_TOTAL || this._tabs.size === 0)) {
         const p = await this._newBackgroundPage()
         p.setDefaultTimeout(LAUNCH_TIMEOUT)
         this._tabs.add(p)
         return p
       }
-      await new Promise((r) => this._waiters.push(r))
+      // tabs freed by ANOTHER muse-server never call our waiters: re-check every 2 s too
+      await new Promise((r) => { this._waiters.push(r); setTimeout(r, 2000) })
     }
   }
 
@@ -239,8 +287,35 @@ class MuseDriver {
       return
     } catch { /* nobody has: start it */ }
 
+    await withLaunchLock(async () => {
+      try { await attach(url); return } catch { /* another server may have started it while we waited for the lock */ }
+      await this._startChrome(attach, url)
+    })
+  }
+
+  /** Start ONE Chrome on PROFILE_DIR (caller holds the launch lock) and attach to it. */
+  async _startChrome(attach, url) {
+    // A Chrome already on this profile but not answering on our port can never be reached (old muse-server
+    // without the port flag, or a start that lost the port race): it only eats RAM. The profile is Muse's
+    // own, so closing it is safe - and a new start on the same profile would just hand off to it.
+    const stale = chromePidsOnProfile()
+    if (stale.length) {
+      // a busy Mac can miss attach's 5 s: give a live Chrome a long, cheap probe before calling it stale
+      const alive = await fetch(`${url}/json/version`, { signal: AbortSignal.timeout(15000) }).then((r) => r.ok, () => false)
+      if (alive) {
+        const { chromium } = await import('playwright-core')
+        const b = await chromium.connectOverCDP(url, { timeout: 30000 }).catch(() => null)
+        if (b) { await b.close().catch(() => {}); return attach(url) }
+      }
+      for (const pid of stale) { try { process.kill(pid, 'SIGTERM') } catch {} }
+      const until = Date.now() + 8000
+      while (chromePidsOnProfile().length && Date.now() < until) await sleep(250)
+      for (const pid of chromePidsOnProfile()) { try { process.kill(pid, 'SIGKILL') } catch {} }
+      await sleep(500)
+    }
+
     const args = [
-      `--user-data-dir=${PROFILE_DIR}`,
+      `--user-data-dir=${path.resolve(PROFILE_DIR)}`,
       `--remote-debugging-port=${CDP_PORT}`,
       '--no-first-run',
       '--no-default-browser-check',
@@ -269,12 +344,14 @@ class MuseDriver {
       : spawn(CHROME_PATH, args, { detached: true, stdio: 'ignore' })
     child.on('error', () => {})
     child.unref()
-    const deadline = Date.now() + 20000
+    const deadline = Date.now() + CHROME_START_TIMEOUT_MS
     let last = null
     while (Date.now() < deadline) {
       await sleep(500)
       try { await attach(url); return } catch (e) { last = e }
     }
+    // Never leave the Chrome we just started running unreachable: the next call would start another one.
+    for (const pid of chromePidsOnProfile()) { try { process.kill(pid, 'SIGKILL') } catch {} }
     throw new Error(
       `Started Chrome on ${PROFILE_DIR} but nothing answered on ${url}: ${last && last.message}. ` +
         `A Chrome opened on this profile WITHOUT --remote-debugging-port (an older muse-server) is probably ` +

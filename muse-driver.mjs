@@ -759,6 +759,15 @@ class MuseDriver {
       calm = k && k === key ? calm + 1 : 0
       key = k
     }
+    // Muse paints a ~500 px webp preview first and swaps in the full-size PNG a few seconds later (new blob URL).
+    // Wait (max ~15 s) until no assistant image is still a preview, then rescan, or downloads are thumbnails.
+    const stillPreview = () => p.evaluate(() =>
+      [...document.querySelectorAll('[data-message-role="assistant"] img[src^="blob:"]')]
+        .some((i) => i.complete && i.naturalWidth > 0 && i.naturalWidth < 1000)).catch(() => false)
+    if (items.length && (await stillPreview())) {
+      for (let t = 0; t < 30 && (await stillPreview()); t++) await sleep(500)
+      items = await this._scanMedia(p)
+    }
     const all = [...new Set(items.flatMap((m) => m.urls))]
     const videoCount = items.reduce((n, m) => n + m.videos, 0)
     const result = { items, urls: all, count: all.length, videoCount, threadUrl: p.url() }

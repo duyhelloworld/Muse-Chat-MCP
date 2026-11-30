@@ -29,7 +29,8 @@
   },
   "bin": {
     "muse-mcp": "muse-server.mjs",
-    "muse": "muse-cli.mjs"
+    "muse": "muse-cli.mjs",
+    "muse-login": "muse-login.mjs"
   },
   "scripts": {
     "start": "node muse-server.mjs",

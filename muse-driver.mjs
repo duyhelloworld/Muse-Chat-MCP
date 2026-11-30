@@ -118,35 +118,43 @@ async function withLaunchLock(fn) {
 // Muse instance and the user's own Chrome never opens. So Muse runs a clone of the same app (same version:
 // an older Chrome for Testing cannot read the newer profile and comes up logged out) under its own bundle
 // id, marked background-only. APFS clone (cp -c) costs no disk; rebuilt when the user's Chrome updates.
+// A background-only app never shows a window, so a headful run (MUSE_HEADLESS=0, muse_login) uses a second
+// clone without that flag: same Chrome version and profile, so the login it stores is the one headless reads.
 const SYSTEM_CHROME_APP = '/Applications/Google Chrome.app'
-const MUSE_CHROME_APP = path.join(__dirname, '.muse-chrome', 'Muse Chrome.app')
-const MUSE_BUNDLE_ID = 'ai.muse.chrome'
+const MUSE_APPS = {
+  background: { app: path.join(__dirname, '.muse-chrome', 'Muse Chrome.app'), id: 'ai.muse.chrome', name: 'Muse Chrome' },
+  window: { app: path.join(__dirname, '.muse-chrome', 'Muse Chrome Login.app'), id: 'ai.muse.chrome.login', name: 'Muse Chrome Login' },
+}
 const plistGet = (app, key) => {
   try { return execFileSync('/usr/libexec/PlistBuddy', ['-c', `Print ${key}`, path.join(app, 'Contents/Info.plist')], { encoding: 'utf8' }).trim() } catch { return null }
 }
-function ensureMuseChromeApp() {
+/** Returns the binary of the clone for this mode, building it first if missing or stale. */
+function ensureMuseChromeApp(headless) {
+  const { app, id, name } = headless ? MUSE_APPS.background : MUSE_APPS.window
+  const bin = path.join(app, 'Contents/MacOS/Google Chrome')
   const want = plistGet(SYSTEM_CHROME_APP, 'CFBundleShortVersionString')
   if (!want) throw new Error(`Google Chrome not found at ${SYSTEM_CHROME_APP}`)
-  if (plistGet(MUSE_CHROME_APP, 'CFBundleShortVersionString') === want && plistGet(MUSE_CHROME_APP, 'CFBundleIdentifier') === MUSE_BUNDLE_ID) return
-  const tmp = `${MUSE_CHROME_APP}.building-${process.pid}`
+  if (plistGet(app, 'CFBundleShortVersionString') === want && plistGet(app, 'CFBundleIdentifier') === id) return bin
+  const tmp = `${app}.building-${process.pid}`
   fs.rmSync(tmp, { recursive: true, force: true })
-  fs.mkdirSync(path.dirname(MUSE_CHROME_APP), { recursive: true })
+  fs.mkdirSync(path.dirname(app), { recursive: true })
   execFileSync('cp', ['-cR', SYSTEM_CHROME_APP, tmp])
   const plist = path.join(tmp, 'Contents/Info.plist')
-  execFileSync('/usr/libexec/PlistBuddy', ['-c', `Set CFBundleIdentifier ${MUSE_BUNDLE_ID}`, '-c', 'Set CFBundleName Muse Chrome', plist])
-  try { execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Add LSBackgroundOnly bool true', plist]) } catch {
-    execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Set LSBackgroundOnly true', plist])
+  execFileSync('/usr/libexec/PlistBuddy', ['-c', `Set CFBundleIdentifier ${id}`, '-c', `Set CFBundleName ${name}`, plist])
+  if (headless) {
+    try { execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Add LSBackgroundOnly bool true', plist]) } catch {
+      execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Set LSBackgroundOnly true', plist])
+    }
   }
   execFileSync('xattr', ['-cr', tmp])
   execFileSync('codesign', ['--force', '--deep', '--sign', '-', tmp], { stdio: 'ignore' })
-  fs.rmSync(MUSE_CHROME_APP, { recursive: true, force: true })
-  fs.renameSync(tmp, MUSE_CHROME_APP)
+  fs.rmSync(app, { recursive: true, force: true })
+  fs.renameSync(tmp, app)
+  return bin
 }
 const USE_MUSE_CHROME_APP = process.platform === 'darwin' && !process.env.MUSE_CHROME_PATH
 const CHROME_PATH = process.env.MUSE_CHROME_PATH ||
-  (process.platform === 'darwin' ? path.join(MUSE_CHROME_APP, 'Contents/MacOS/Google Chrome')
-    : process.platform === 'win32' ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
-      : 'google-chrome')
+  (process.platform === 'win32' ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' : 'google-chrome')
 // Each call runs in its own tab, so parallel agents never type into or navigate each other's thread.
 const MAX_TABS = Number(process.env.MUSE_MAX_TABS || 4)
 
@@ -257,9 +265,11 @@ class MuseDriver {
       while (Date.now() < deadline) {
         for (const p of this.ctx.pages()) {
           if (this._tabs.has(p) || p.isClosed()) continue
-          const s = await this.ctx.newCDPSession(p)
-          const { targetInfo } = await s.send('Target.getTargetInfo').finally(() => s.detach().catch(() => {}))
-          if (targetInfo.targetId === targetId) return p
+          // a page can close between pages() and here (headful Chrome opening its first window): skip it
+          const s = await this.ctx.newCDPSession(p).catch(() => null)
+          if (!s) continue
+          const info = await s.send('Target.getTargetInfo').catch(() => null).finally(() => s.detach().catch(() => {}))
+          if (info && info.targetInfo.targetId === targetId) return p
         }
         await sleep(100)
       }
@@ -344,7 +354,8 @@ class MuseDriver {
       await sleep(500)
     }
 
-    if (USE_MUSE_CHROME_APP) ensureMuseChromeApp() // under the launch lock: one server builds it
+    // under the launch lock: one server builds the clone
+    const chromePath = USE_MUSE_CHROME_APP ? ensureMuseChromeApp(this.headless) : CHROME_PATH
 
     const args = [
       `--user-data-dir=${path.resolve(PROFILE_DIR)}`,
@@ -370,10 +381,11 @@ class MuseDriver {
     ]
     // macOS: spawning the binary makes Chrome the active app; `open -g -n` starts a new instance without
     // bringing it to the front, so the user keeps typing where they were.
-    const appBundle = process.platform === 'darwin' && CHROME_PATH.match(/^(.*?\.app)\//)
+    // A headful run is for the user (sign-in), so it may come to the front.
+    const appBundle = process.platform === 'darwin' && chromePath.match(/^(.*?\.app)\//)
     const child = appBundle
-      ? spawn('open', ['-g', '-n', '-a', appBundle[1], '--args', ...args], { detached: true, stdio: 'ignore' })
-      : spawn(CHROME_PATH, args, { detached: true, stdio: 'ignore' })
+      ? spawn('open', [...(this.headless ? ['-g'] : []), '-n', '-a', appBundle[1], '--args', ...args], { detached: true, stdio: 'ignore' })
+      : spawn(chromePath, args, { detached: true, stdio: 'ignore' })
     child.on('error', () => {})
     child.unref()
     const deadline = Date.now() + CHROME_START_TIMEOUT_MS
@@ -465,22 +477,25 @@ class MuseDriver {
 
   /** Open the app and, if needed, wait for the user to complete Meta login. */
   async login(timeoutMs = 300000) {
-    if (this.headless && !(await this.status()).loggedIn) await this._relaunchWithWindow()
+    // Logged out, muse.ai redirects to the Meta sign-in and the status navigation aborts: that is "not logged in" too.
+    const loggedIn = await this.status().then((st) => st.loggedIn, () => false)
+    if (this.headless && !loggedIn) await this._relaunchWithWindow()
     return this._serial(() => this._login(timeoutMs))
   }
 
   /** Meta sign-in needs a window the user can type in: restart the shared Chrome headful. */
   async _relaunchWithWindow() {
     this.headless = false
-    const cdp = await this.browser.newBrowserCDPSession()
-    await cdp.send('Browser.close').catch(() => {})
+    // the browser may already be gone (another muse-server restarting it): then there is nothing to close
+    const cdp = this.browser && (await this.browser.newBrowserCDPSession().catch(() => null))
+    if (cdp) await cdp.send('Browser.close').catch(() => {})
     const deadline = Date.now() + 10000
     while (this.isRunning() && Date.now() < deadline) await sleep(200)
     await sleep(1000) // let Chrome release the profile lock before the next launch takes it
   }
 
   async _login(timeoutMs) {
-    await this.gotoApp()
+    await this.gotoApp().catch(() => {}) // a redirect to the sign-in page aborts this navigation; the window is open either way
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
       const auth = await this.checkAuth()

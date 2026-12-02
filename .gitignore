@@ -21,3 +21,4 @@ Thumbs.db
 .muse-profile-batch/
 .muse-chrome/
 .muse-profile*.launch.lock/
+.muse-profile.tabs/

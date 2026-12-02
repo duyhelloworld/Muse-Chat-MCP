@@ -158,6 +158,28 @@ const CHROME_PATH = process.env.MUSE_CHROME_PATH ||
 // Each call runs in its own tab, so parallel agents never type into or navigate each other's thread.
 const MAX_TABS = Number(process.env.MUSE_MAX_TABS || 4)
 
+// Tab hygiene (2026-12-02: 16 leftover thread tabs ≈ 6 GB in the shared Chrome froze a 16 GB Mac whose swap was full).
+// - An idle tab closes after IDLE_TAB_MS (was: each process kept one idle tab forever).
+// - Every process records the CDP target ids of the tabs it opened in TAB_DIR/<pid>.json; a page no live process
+//   owns (its process exited — batch scripts end with process.exit and never close their tabs) is closed on the
+//   next acquire. Pages are listed over the DevTools HTTP endpoint, so reaping needs no Playwright session.
+// - When the machine is swapping hard (swap used ≥ 85 % and ≥ 4 GB) the whole browser gets one tab at a time.
+const IDLE_TAB_MS = Number(process.env.MUSE_IDLE_TAB_MS || 180000)
+const TAB_DIR = `${path.resolve(PROFILE_DIR)}.tabs`
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
+let swapCache = { t: 0, tight: false }
+function swapCritical() {
+  if (process.platform !== 'darwin' || process.env.MUSE_IGNORE_SWAP === '1') return false
+  if (Date.now() - swapCache.t < 30000) return swapCache.tight
+  let tight = false
+  try {
+    const m = execFileSync('sysctl', ['-n', 'vm.swapusage'], { encoding: 'utf8' }).match(/total = ([\d.]+)M\s+used = ([\d.]+)M/)
+    if (m) tight = Number(m[2]) >= 0.85 * Number(m[1]) && Number(m[2]) >= 4096
+  } catch {}
+  swapCache = { t: Date.now(), tight }
+  return tight
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 // Attachments: a remote fetch with no deadline used to hang muse_chat until its own 600s timeout with no
@@ -202,6 +224,7 @@ class MuseDriver {
     this._lastPage = null               // tab of the latest call: target of follow-ups with no chat given
     this._tabs = new Set()              // tabs this process opened
     this._idle = []
+    this._targetOf = new Map()          // page -> CDP targetId (for the cross-process tab registry)
     this._waiters = []
     this._launching = null
     this.headless = HEADLESS
@@ -238,10 +261,14 @@ class MuseDriver {
         let i = want ? this._idle.findIndex((p) => p.url().includes(want)) : -1
         if (i < 0) i = this._idle.indexOf(this._lastPage)
         if (i < 0) i = 0
-        return this._idle.splice(i, 1)[0]
+        const p = this._idle.splice(i, 1)[0]
+        clearTimeout(p._museIdleTimer)
+        return p
       }
+      await this._reapOrphanTabs()
       const openInBrowser = this.ctx ? this.ctx.pages().filter((p) => !p.isClosed()).length : 0
-      if (this._tabs.size < MAX_TABS && (openInBrowser < MAX_TABS_TOTAL || this._tabs.size === 0)) {
+      const total = swapCritical() ? 1 : MAX_TABS_TOTAL
+      if (this._tabs.size < MAX_TABS && (openInBrowser < total || this._tabs.size === 0)) {
         const p = await this._newBackgroundPage()
         p.setDefaultTimeout(LAUNCH_TIMEOUT)
         this._tabs.add(p)
@@ -261,6 +288,7 @@ class MuseDriver {
     const cdp = await this.browser.newBrowserCDPSession()
     try {
       const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', background: true })
+      this._registerTab(targetId) // before anything else: another process's reaper must see it as owned
       const deadline = Date.now() + 10000
       while (Date.now() < deadline) {
         for (const p of this.ctx.pages()) {
@@ -269,7 +297,7 @@ class MuseDriver {
           const s = await this.ctx.newCDPSession(p).catch(() => null)
           if (!s) continue
           const info = await s.send('Target.getTargetInfo').catch(() => null).finally(() => s.detach().catch(() => {}))
-          if (info && info.targetInfo.targetId === targetId) return p
+          if (info && info.targetInfo.targetId === targetId) { this._targetOf.set(p, targetId); return p }
         }
         await sleep(100)
       }
@@ -279,13 +307,69 @@ class MuseDriver {
     }
   }
 
+  _registerTab(targetId, drop = false) {
+    try {
+      fs.mkdirSync(TAB_DIR, { recursive: true })
+      const f = path.join(TAB_DIR, `${process.pid}.json`)
+      let ids = []
+      try { ids = JSON.parse(fs.readFileSync(f, 'utf8')) } catch {}
+      if (targetId) ids = drop ? ids.filter((x) => x !== targetId) : [...new Set([...ids, targetId])]
+      fs.writeFileSync(f, JSON.stringify(ids)) // kept even when empty: "this process speaks the registry"
+    } catch {}
+  }
+
+  _closeTab(page) {
+    clearTimeout(page._museIdleTimer)
+    this._tabs.delete(page)
+    this._idle = this._idle.filter((p) => p !== page)
+    if (this._lastPage === page) this._lastPage = this._idle[this._idle.length - 1] || null
+    const id = this._targetOf.get(page)
+    this._targetOf.delete(page)
+    page.close().catch(() => {})
+    if (id) this._registerTab(id, true)
+  }
+
+  /** Close Muse pages that no live process owns (their process exited without closing them). */
+  async _reapOrphanTabs() {
+    if (process.env.MUSE_CDP) return
+    let pages
+    try {
+      const r = await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`, { signal: AbortSignal.timeout(3000) })
+      pages = (await r.json()).filter((t) => t.type === 'page')
+    } catch { return }
+    const owned = new Set()
+    let files = []
+    try { files = fs.readdirSync(TAB_DIR) } catch {}
+    // A live Muse process without a registry file runs an older driver and never records its tabs: its pages would
+    // look orphaned. Reap nothing until every live Muse process speaks the registry.
+    let ps = ''
+    try { ps = execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', maxBuffer: 16 << 20 }) } catch { return }
+    const have = new Set(files.map((f) => Number(f.replace(/\.json$/, ''))))
+    for (const line of ps.split('\n')) {
+      const m = line.match(/^\s*(\d+)\s+(\S*node\S*)\s+(.*)$/)
+      if (m && /muse/i.test(m[3]) && Number(m[1]) !== process.pid && !have.has(Number(m[1]))) return
+    }
+    for (const f of files) {
+      const pid = Number(f.replace(/\.json$/, ''))
+      const fp = path.join(TAB_DIR, f)
+      if (!pid || !pidAlive(pid)) { fs.rmSync(fp, { force: true }); continue }
+      try { for (const id of JSON.parse(fs.readFileSync(fp, 'utf8'))) owned.add(id) } catch {}
+    }
+    for (const t of pages) {
+      if (owned.has(t.id)) continue
+      await fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${t.id}`, { signal: AbortSignal.timeout(3000) }).catch(() => {})
+    }
+  }
+
   _release(page) {
     if (!page.isClosed()) {
-      if (this._idle.length >= 1) {
-        this._tabs.delete(page)
-        if (this._lastPage === page) this._lastPage = this._idle[this._idle.length - 1]
-        page.close().catch(() => {})
-      } else this._idle.push(page)
+      if (this._idle.length >= 1) this._closeTab(page)
+      else {
+        this._idle.push(page)
+        clearTimeout(page._museIdleTimer)
+        page._museIdleTimer = setTimeout(() => { if (this._idle.includes(page)) this._closeTab(page) }, IDLE_TAB_MS)
+        page._museIdleTimer.unref?.()
+      }
     }
     const w = this._waiters.shift()
     if (w) w()
@@ -296,6 +380,7 @@ class MuseDriver {
   }
 
   async launch() {
+    this._registerTab(null) // announce: this process records its tabs (see _reapOrphanTabs)
     if (this.isRunning()) return
     if (!this._launching) this._launching = this._launch().finally(() => { this._launching = null })
     return this._launching
@@ -1053,7 +1138,7 @@ class MuseDriver {
 
   /** Close this process's tabs and detach. The shared Chrome stays up for the other servers. */
   async close() {
-    for (const p of this._tabs) await p.close().catch(() => {})
+    for (const p of [...this._tabs]) this._closeTab(p)
     this._tabs.clear()
     this._idle = []
     this._lastPage = null

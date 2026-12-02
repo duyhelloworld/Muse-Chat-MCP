@@ -343,6 +343,12 @@ opencode, Cursor, Cline, Aider, … anything that can read files.
 | `MUSE_PROFILE_DIR` | `./.muse-profile` | dedicated Chrome profile (holds your login) |
 | `MUSE_CDP_PORT` | 9333 for the default profile, a fixed per-path port for any other | Chrome debugging port; each profile gets its own so two profiles never fight over one port (that left orphan headless Chromes) |
 | `MUSE_MAX_TABS_TOTAL` | `6` | tabs open in the shared Chrome across ALL muse-servers |
+| `MUSE_IDLE_TAB_MS` | `180000` | an idle tab closes after this long (was kept forever, one per process) |
+| `MUSE_IGNORE_SWAP` | unset | `1` = keep `MUSE_MAX_TABS_TOTAL` even when macOS swap is ≥ 85 % full (default: 1 tab total then) |
+
+Tabs a process opened are recorded in `<profile>.tabs/<pid>.json`; a Muse page that no live process owns (a batch
+script exited without closing it) is closed on the next tab request — but only once every live Muse process uses a
+driver that keeps this registry, so an older muse-server's tabs are never closed under it.
 | `MUSE_CHROME_START_TIMEOUT_MS` | `45000` | wait for a freshly started Chrome; on timeout it is killed, never left running |
 | `MUSE_URL` | `https://muse.ai/` | app URL |
 | `MUSE_CHANNEL` | `chrome` | `chrome` or `msedge` |

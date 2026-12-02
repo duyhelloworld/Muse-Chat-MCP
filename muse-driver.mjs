@@ -163,7 +163,8 @@ const MAX_TABS = Number(process.env.MUSE_MAX_TABS || 4)
 // - Every process records the CDP target ids of the tabs it opened in TAB_DIR/<pid>.json; a page no live process
 //   owns (its process exited — batch scripts end with process.exit and never close their tabs) is closed on the
 //   next acquire. Pages are listed over the DevTools HTTP endpoint, so reaping needs no Playwright session.
-// - When the machine is swapping hard (swap used ≥ 85 % and ≥ 4 GB) the whole browser gets one tab at a time.
+// - When the machine is under critical memory pressure (kernel level 4, or swap ≥ 95 % full at level ≥ 2) the whole
+//   browser gets one tab at a time.
 const IDLE_TAB_MS = Number(process.env.MUSE_IDLE_TAB_MS || 180000)
 const TAB_DIR = `${path.resolve(PROFILE_DIR)}.tabs`
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
@@ -172,9 +173,10 @@ function swapCritical() {
   if (process.platform !== 'darwin' || process.env.MUSE_IGNORE_SWAP === '1') return false
   if (Date.now() - swapCache.t < 30000) return swapCache.tight
   let tight = false
-  try {
+  try { // kernel pressure 4 = critical; or swap ≥ 95 % full while pressure ≥ 2 (used swap alone drains slowly)
+    const lvl = Number(execFileSync('sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'], { encoding: 'utf8' }).trim())
     const m = execFileSync('sysctl', ['-n', 'vm.swapusage'], { encoding: 'utf8' }).match(/total = ([\d.]+)M\s+used = ([\d.]+)M/)
-    if (m) tight = Number(m[2]) >= 0.85 * Number(m[1]) && Number(m[2]) >= 4096
+    tight = lvl >= 4 || (lvl >= 2 && !!m && Number(m[2]) >= 0.95 * Number(m[1]))
   } catch {}
   swapCache = { t: Date.now(), tight }
   return tight

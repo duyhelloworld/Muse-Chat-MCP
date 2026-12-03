@@ -858,6 +858,8 @@ class MuseDriver {
   /** Country Chrome exits from (null if unknown). */
   async egressCountry() {
     const p = await this.requirePage()
+    // a fresh tab is about:blank, where the fetch fails -> "unknown" -> every video blocked; measure from the app page
+    if (!/^https?:/.test(p.url())) await this.gotoApp().catch(() => {})
     return p.evaluate(() => fetch('https://ipinfo.io/json').then((r) => r.json()).then((j) => j.country || null), null).catch(() => null)
   }
 

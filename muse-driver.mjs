@@ -56,6 +56,8 @@ const PROFILE_DIR =
 // user's keystrokes into Muse. MUSE_HEADLESS=0 shows the window; muse_login shows it when sign-in is needed.
 const HEADLESS = process.env.MUSE_HEADLESS !== '0'
 const PROXY = process.env.MUSE_PROXY || ''
+const BLOCKED_COUNTRIES = (process.env.MUSE_BLOCKED_COUNTRIES || 'VN').split(',').map((x) => x.trim().toUpperCase()).filter(Boolean)
+const VIDEO_RE = /\b(video|animate|animation|image-to-video|i2v|clip)\b/i
 const CHANNEL = process.env.MUSE_CHANNEL || 'chrome'
 const LAUNCH_TIMEOUT = Number(process.env.MUSE_LAUNCH_TIMEOUT_MS || 60000)
 // Streaming: only surface text that has been stable this long, so we never emit
@@ -557,7 +559,7 @@ class MuseDriver {
       const composerReady = await this.hasComposer()
       // Country Chrome actually exits from: video generation is region-locked, so this tells a 403 "not available in
       // your country/region" apart from a VPN that is installed but not connected (headless extension, 2026-12-03).
-      const egress = await this.page.evaluate(() => fetch('https://ipinfo.io/json').then((r) => r.json()).then((j) => j.country || null), null).catch(() => null)
+      const egress = await this.egressCountry()
       return {
         browserRunning: true,
         url: this.page.url(),
@@ -853,7 +855,27 @@ class MuseDriver {
   }
 
   /** Send a prompt and wait for the full assistant reply. */
+  /** Country Chrome exits from (null if unknown). */
+  async egressCountry() {
+    const p = await this.requirePage()
+    return p.evaluate(() => fetch('https://ipinfo.io/json').then((r) => r.json()).then((j) => j.country || null), null).catch(() => null)
+  }
+
+  /**
+   * Hard rule (owner, 2026-12-03): a video request is only sent when the VPN is on. One 403 "not available in your
+   * country/region" makes Muse refuse that request for the whole ACCOUNT, even reworded or in a new chat — so a
+   * request sent from a blocked country burns it. Blocked: MUSE_BLOCKED_COUNTRIES (default VN); unknown = blocked.
+   */
+  async _guardVideo(prompt) {
+    if (!VIDEO_RE.test(prompt || '')) return
+    const c = await this.egressCountry()
+    if (!c || BLOCKED_COUNTRIES.includes(c)) {
+      throw new Error(`VPN off: egress country ${c || 'unknown'} — video request NOT sent (one region 403 locks it for the account). Connect the VPN in the Muse window (scripts/open-profile-window.sh), check muse_status.egressCountry, then retry.`)
+    }
+  }
+
   async chat(prompt, opts = {}) {
+    await this._guardVideo(prompt)
     return this._serial(() => this._run(prompt, opts), opts.chat)
   }
 
@@ -862,6 +884,7 @@ class MuseDriver {
    * @param {(fullText:string)=>void} opts.onDelta called with the cumulative reply text
    */
   async chatStream(prompt, opts = {}) {
+    await this._guardVideo(prompt)
     return this._serial(() => this._run(prompt, opts), opts.chat)
   }
 

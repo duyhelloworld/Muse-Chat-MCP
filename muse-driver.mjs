@@ -875,8 +875,8 @@ class MuseDriver {
   }
 
   async chat(prompt, opts = {}) {
-    await this._guardVideo(prompt)
-    return this._serial(() => this._run(prompt, opts), opts.chat)
+    // the egress check needs a tab, and tabs only exist inside _serial
+    return this._serial(async () => { await this._guardVideo(prompt); return this._run(prompt, opts) }, opts.chat)
   }
 
   /**
@@ -884,8 +884,8 @@ class MuseDriver {
    * @param {(fullText:string)=>void} opts.onDelta called with the cumulative reply text
    */
   async chatStream(prompt, opts = {}) {
-    await this._guardVideo(prompt)
-    return this._serial(() => this._run(prompt, opts), opts.chat)
+    // the egress check needs a tab, and tabs only exist inside _serial
+    return this._serial(async () => { await this._guardVideo(prompt); return this._run(prompt, opts) }, opts.chat)
   }
 
   async readLast() {

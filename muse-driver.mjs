@@ -613,6 +613,7 @@ class MuseDriver {
     await p.keyboard.press('Escape').catch(() => {})
     const compose = p.locator('[data-testid="hatch-chat-compose"]').first()
     const menuItem = p.getByRole('menuitem', { name: /new side chat/i }).first()
+    const emptyBtn = p.locator('[data-testid="hatch-side-chats-panel-content"]').getByRole('button', { name: /new side chat/i }).first()
     const visible = (l) => l.isVisible().catch(() => false)
     // Wide window: the sidebar's "+" by Side chats IS hatch-chat-compose. Narrow: it hides behind the
     // Chats switcher. Wait for whichever renders - checking once raced the app still hydrating.
@@ -624,6 +625,9 @@ class MuseDriver {
     }
     if (await visible(compose)) {
       await compose.click({ timeout: 10000 })
+    } else if (await visible(emptyBtn)) {
+      // account with no side chat yet: the panel shows "Start a side chat" + a plain "New side chat" button
+      await emptyBtn.click({ timeout: 10000 })
     } else {
       await p.locator('[data-testid="hatch-side-chats-options"]').first().click({ timeout: 10000 })
       await sleep(700)

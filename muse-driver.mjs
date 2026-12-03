@@ -55,6 +55,7 @@ const PROFILE_DIR =
 // Headless by default: with no window, Chrome has nothing to activate, so a call can never pull the
 // user's keystrokes into Muse. MUSE_HEADLESS=0 shows the window; muse_login shows it when sign-in is needed.
 const HEADLESS = process.env.MUSE_HEADLESS !== '0'
+const PROXY = process.env.MUSE_PROXY || ''
 const CHANNEL = process.env.MUSE_CHANNEL || 'chrome'
 const LAUNCH_TIMEOUT = Number(process.env.MUSE_LAUNCH_TIMEOUT_MS || 60000)
 // Streaming: only surface text that has been stable this long, so we never emit
@@ -462,6 +463,12 @@ class MuseDriver {
       '--disable-renderer-backgrounding',
       '--window-size=1366,900',
       ...(this.headless ? ['--headless=new'] : []),
+      // VPN for headless runs: a VPN browser extension does not reconnect when headless Chrome starts (measured
+      // 2026-12-03: Surfshark loaded, egress still the home ISP). Route Chrome through the VPN's proxy instead,
+      // e.g. MUSE_PROXY=socks5://127.0.0.1:1080 or http://host:port. Chrome cannot send proxy credentials
+      // from a flag: use a proxy without auth (a VPN desktop app's local proxy), or keep a headed window with the
+      // VPN extension connected and let the driver attach to it (scripts/open-profile-window.sh).
+      ...(PROXY ? [`--proxy-server=${PROXY}`, '--proxy-bypass-list=<-loopback>'] : []),
       // Chrome activates itself when it opens its first window, even under `open -g`. Start with none:
       // every call's tab is a background one (_newBackgroundPage) and goes to APP_URL itself.
       '--no-startup-window',
@@ -548,6 +555,9 @@ class MuseDriver {
       await this.gotoApp()
       const auth = await this.checkAuth()
       const composerReady = await this.hasComposer()
+      // Country Chrome actually exits from: video generation is region-locked, so this tells a 403 "not available in
+      // your country/region" apart from a VPN that is installed but not connected (headless extension, 2026-12-03).
+      const egress = await this.page.evaluate(() => fetch('https://ipinfo.io/json').then((r) => r.json()).then((j) => j.country || null), null).catch(() => null)
       return {
         browserRunning: true,
         url: this.page.url(),
@@ -557,6 +567,8 @@ class MuseDriver {
         profileDir: PROFILE_DIR,
         headless: this.headless,
         cdp: `127.0.0.1:${CDP_PORT}`,
+        egressCountry: egress,
+        proxy: PROXY || null,
         tabs: this._tabs.size,
       }
     })

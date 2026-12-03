@@ -354,6 +354,7 @@ driver that keeps this registry, so an older muse-server's tabs are never closed
 | `MUSE_CHANNEL` | `chrome` | `chrome` or `msedge` |
 | `MUSE_HEADLESS=1` | off | run headless (log in headed first) |
 | `MUSE_CDP` | – | attach to an existing Chrome at this URL (e.g. `http://127.0.0.1:9222`) instead of launching |
+| `MUSE_PROXY` | – | `--proxy-server` for the Chrome the driver starts (e.g. `socks5://127.0.0.1:1080`); no credentials. A VPN **extension** does not reconnect in headless Chrome — either use a VPN app's local proxy here, or run `sh scripts/open-profile-window.sh`, connect the extension in that window and keep it open: the driver attaches to it on the same CDP port. `muse_status` reports `egressCountry`. |
 | `MUSE_STREAM_QUIET_MS` | `600` | streaming stability window (skip mid-message draft rewrites) |
 | `MUSE_LAUNCH_TIMEOUT_MS` | `60000` | launch / navigation timeout |
 | `MUSE_SHIM_PORT` | `8787` | shim port (`0` disables the shim) |

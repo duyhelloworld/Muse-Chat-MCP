@@ -155,12 +155,20 @@ export function buildServer() {
         baseline: z.string().optional().describe('Compare the newest image against an earlier one: a file path (gives changedPct) or the 16-hex hash a previous muse_media returned (gives dhashHamming).'),
         download: z.boolean().optional().describe('Download the original media to disk (default false).'),
         dir: z.string().optional().describe('Directory for downloads (default: ./downloads next to the server).'),
+        min_width: z.number().int().positive().max(8192).optional().describe('Images whose long side is below this are previews, not originals (default 1000). The driver opens each such image in the Muse viewer to load the original before downloading; downloads still below it are flagged preview: true.'),
+        resize: z.object({
+          width: z.number().int().positive().max(8192).optional(),
+          height: z.number().int().positive().max(8192).optional(),
+          fit: z.enum(['cover', 'contain', 'inside']).optional(),
+          format: z.enum(['png', 'webp', 'jpg']).optional(),
+        }).optional().describe('With download: also write a copy at exactly this size (e.g. {width:1080,height:1920} for a wallpaper; fit cover crops, default png). Returned as downloads.saved[].resized.'),
       },
     },
-    async ({ chat, as_image, which, max_size, baseline, download, dir } = {}) => {
+    async ({ chat, as_image, which, max_size, baseline, download, dir, min_width, resize } = {}) => {
       try {
         const { imageBuffers = [], ...result } = await driver.chatMedia(chat, {
           download: !!download, dir, images: as_image !== false, which, maxSize: max_size, baseline,
+          minWidth: min_width, resize,
         })
         const content = [{ type: 'text', text: JSON.stringify(result, null, 2) }]
         for (const buf of imageBuffers) content.push({ type: 'image', data: buf.toString('base64'), mimeType: 'image/png' })

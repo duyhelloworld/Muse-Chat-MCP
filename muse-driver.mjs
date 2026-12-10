@@ -28,7 +28,7 @@ import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { fileURLToPath } from 'node:url'
-import { toPng, dimensions, compare, hashHex, hammingHex, DEFAULT_MAX_SIZE, CHANGED_THRESHOLD_PCT } from './muse-media.mjs'
+import { toPng, dimensions, compare, hashHex, hammingHex, resizeTo, DEFAULT_MAX_SIZE, CHANGED_THRESHOLD_PCT } from './muse-media.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -196,6 +196,8 @@ const ATTACH_TIMEOUT_MS = Number(process.env.MUSE_ATTACH_TIMEOUT_MS || 30000)
 const MAX_MEDIA_FETCH = 12
 // Images whose sides are both under this are UI icons (Gmail/Calendar share badges, s200x200), not output.
 const MIN_MEDIA_SIDE = 256
+/** Muse's in-thread preview is 498x885; anything whose long side is under this is not the original. */
+const PREVIEW_MAX_SIDE = 1000
 
 /** fetch with a timeout per attempt; retries network errors/timeouts/5xx, fails fast on 4xx. */
 async function fetchWithTimeout(url, { timeoutMs = ATTACH_FETCH_TIMEOUT_MS, retries = ATTACH_FETCH_RETRIES } = {}) {
@@ -222,6 +224,8 @@ const localFile = (p) => {
 
 class MuseDriver {
   constructor() {
+    /** preview blob URL -> {buf, mime} of the original fetched from the image viewer (capped, oldest dropped). */
+    this._originals = new Map()
     this.ctx = null
     this.browser = null
     this.lastError = null
@@ -991,7 +995,7 @@ class MuseDriver {
     return this._serial(() => this._chatMedia(chat, opts), typeof chat === 'string' ? chat : undefined)
   }
 
-  async _chatMedia(chat, { download = false, dir, images = false, maxSize = DEFAULT_MAX_SIZE, which = 'last', baseline } = {}) {
+  async _chatMedia(chat, { download = false, dir, images = false, maxSize = DEFAULT_MAX_SIZE, which = 'last', baseline, minWidth = PREVIEW_MAX_SIDE, resize } = {}) {
     const p = await this.requirePage()
     if (chat !== undefined && chat !== null && chat !== '') await this._openChat(chat)
     else await this.gotoApp()
@@ -1013,19 +1017,61 @@ class MuseDriver {
     }
     // Muse paints a ~500 px webp preview first and swaps in the full-size PNG a few seconds later (new blob URL).
     // Wait (max ~15 s) until no assistant image is still a preview, then rescan, or downloads are thumbnails.
-    const stillPreview = () => p.evaluate(() =>
+    const stillPreview = () => p.evaluate((min) =>
       [...document.querySelectorAll('[data-message-role="assistant"] img[src^="blob:"]')]
-        .some((i) => i.complete && i.naturalWidth > 0 && i.naturalWidth < 1000)).catch(() => false)
+        .some((i) => i.complete && i.naturalWidth > 0 && Math.max(i.naturalWidth, i.naturalHeight) < min), minWidth).catch(() => false)
     if (items.length && (await stillPreview())) {
-      for (let t = 0; t < 30 && (await stillPreview()); t++) await sleep(500)
+      for (let t = 0; t < 10 && (await stillPreview()); t++) await sleep(500)
+      // Since 2026-12-10 the thread shows only a ~124 px tile backed by the 498x885 preview; the original is
+      // fetched only when the image viewer opens ("Open generated image" button). Open each one, then rescan.
+      if (await stillPreview()) await this._openOriginals(p, minWidth)
       items = await this._scanMedia(p)
     }
     const all = [...new Set(items.flatMap((m) => m.urls))]
     const videoCount = items.reduce((n, m) => n + m.videos, 0)
     const result = { items, urls: all, count: all.length, videoCount, threadUrl: p.url() }
-    if (download && all.length) result.downloads = await this._downloadMedia(all, dir)
+    if (download && all.length) result.downloads = await this._downloadMedia(all, dir, { minWidth, resize })
     if (images) Object.assign(result, await this._mediaImages(all, { maxSize, which, baseline }))
     return result
+  }
+
+  /**
+   * Open the viewer of every assistant image still smaller than [minWidth] so Muse swaps the original into the
+   * message (new blob URL), then close it. Muse 2026-12-10: originals load only through the viewer.
+   */
+  async _openOriginals(p, minWidth) {
+    const buttons = p.locator(`${SELECTORS.assistant} [aria-label^="Open generated image"]`)
+    const n = await buttons.count().catch(() => 0)
+    for (let k = 0; k < n; k++) {
+      // The tile inside the button is the preview: its blob URL is the key the scan/download will ask for.
+      const preview = await buttons.nth(k).evaluate((b, min) => {
+        const img = b.querySelector('img[src^="blob:"]')
+        return img && img.naturalWidth > 0 && Math.max(img.naturalWidth, img.naturalHeight) < min ? img.src : null
+      }, minWidth).catch(() => null)
+      if (!preview) continue
+      const clicked = await buttons.nth(k).click({ timeout: 5000 }).then(() => true, (e) => { log('openOriginals click failed:', e && e.message && e.message.split('\n')[0]); return false })
+      if (!clicked) continue
+      // The viewer shows the original as its own <img> (outside the message); Muse does not always swap it into
+      // the thread, and the blob may be revoked once the viewer closes: fetch it while open.
+      let big = null
+      for (let t = 0; t < 30 && !big; t++) {
+        await sleep(500)
+        big = await p.evaluate((min) => {
+          const i = [...document.querySelectorAll('img[src^="blob:"]')]
+            .filter((x) => !x.closest('[data-message-role]') && Math.max(x.naturalWidth, x.naturalHeight) >= min)
+            .sort((a, b) => b.naturalWidth - a.naturalWidth)[0]
+          return i ? i.src : null
+        }, minWidth).catch(() => null)
+      }
+      if (big) {
+        try {
+          this._originals.set(preview, await this._fetchBytes(big))
+          while (this._originals.size > 24) this._originals.delete(this._originals.keys().next().value)
+        } catch (e) { log('openOriginals fetch failed:', e && e.message) }
+      } else log('openOriginals: viewer showed no image >=', minWidth, 'px')
+      await p.keyboard.press('Escape').catch(() => {})
+      await sleep(400)
+    }
   }
 
   _scanMedia(p) {
@@ -1104,6 +1150,8 @@ class MuseDriver {
 
   /** Fetch a media URL's bytes, in the page first (blob: URLs, cookie-authed http), then from Node. */
   async _fetchBytes(u) {
+    // Originals captured from the image viewer, keyed by the in-thread preview blob URL (_openOriginals).
+    if (this._originals.has(u)) return this._originals.get(u)
     const p = this.page
     if (p && !p.isClosed()) {
       const r = await p.evaluate(async (url) => {
@@ -1128,7 +1176,12 @@ class MuseDriver {
     return this._serial(() => this._downloadMedia(urls, dir))
   }
 
-  async _downloadMedia(urls, dir) {
+  /**
+   * [minWidth]: images narrower than this are flagged `preview: true` (not the original). [resize] = {width, height,
+   * fit ('cover' default | 'contain' | 'inside'), format ('png' | 'webp' | 'jpg')}: also write a resized copy
+   * (`resized` field) so callers get the exact size they need (1080x1920 wallpaper, 512 icon…) from the original.
+   */
+  async _downloadMedia(urls, dir, { minWidth = PREVIEW_MAX_SIDE, resize } = {}) {
     const outDir = dir || path.join(__dirname, 'downloads')
     fs.mkdirSync(outDir, { recursive: true })
     const saved = []
@@ -1142,7 +1195,16 @@ class MuseDriver {
         if (!path.extname(name)) name += ext || '.bin'
         const dest = path.join(outDir, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}-${name}`)
         fs.writeFileSync(dest, buf)
-        saved.push({ url: u.startsWith('blob:') ? 'blob' : u, file: dest, bytes: buf.length, mime })
+        const entry = { url: u.startsWith('blob:') ? 'blob' : u, file: dest, bytes: buf.length, mime }
+        if (/^image\//i.test(mime)) {
+          try {
+            const { width, height } = await dimensions(buf)
+            Object.assign(entry, { width, height })
+            if (Math.max(width, height) < minWidth) entry.preview = true
+            if (resize && (resize.width || resize.height)) entry.resized = await resizeTo(buf, dest, resize)
+          } catch { /* not decodable */ }
+        }
+        saved.push(entry)
       } catch (e) {
         saved.push({ url: u.startsWith('blob:') ? 'blob' : u, error: String((e && e.message) || e) })
       }

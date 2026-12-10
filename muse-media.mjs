@@ -69,3 +69,16 @@ export async function compare(prev, next) {
 export const hashHex = async (input) => (await dHash(input)).toString(16).padStart(16, '0')
 
 export const hammingHex = (a, b) => popcount(BigInt('0x' + a) ^ BigInt('0x' + b))
+
+/**
+ * Write a resized copy of [input] next to [dest]: `<dest base>-<w>x<h>.<format>`. [opts] = {width, height,
+ * fit: 'cover' (default, crop to fill) | 'contain' | 'inside', format: 'png' (default) | 'webp' | 'jpg'}.
+ */
+export async function resizeTo(input, dest, { width, height, fit = 'cover', format = 'png' } = {}) {
+  const fmt = format === 'jpeg' ? 'jpg' : format
+  const out = `${dest.replace(/\.[^./]+$/, '')}-${width || 'auto'}x${height || 'auto'}.${fmt}`
+  let img = sharp(input).resize({ width: width || undefined, height: height || undefined, fit, position: 'centre' })
+  img = fmt === 'webp' ? img.webp({ quality: 90 }) : fmt === 'jpg' ? img.jpeg({ quality: 92 }) : img.png()
+  const info = await img.toFile(out)
+  return { file: out, width: info.width, height: info.height, bytes: info.size }
+}

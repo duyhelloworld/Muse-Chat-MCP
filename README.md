@@ -112,7 +112,7 @@ Add to `claude_desktop_config.json`:
 | `muse_chats` | `query?` | list chats (Main chat / Channels / Side chats), optional title filter |
 | `muse_open_chat` | `target` | open a chat (title, index, URL, or id) |
 | `muse_read_chat` | `chat?`, `max?` | messages of a chat (all roles, with media links) |
-| `muse_media` | `chat?`, `as_image?`, `which?`, `max_size?`, `baseline?`, `download?`, `dir?` | media links + the newest image inline as PNG, with `changedPct` vs the previous image (optionally downloaded) |
+| `muse_media` | `chat?`, `as_image?`, `which?`, `max_size?`, `baseline?`, `download?`, `dir?`, `min_width?`, `resize?` | media links + the newest image inline as PNG, with `changedPct` vs the previous image (optionally downloaded). Previews (long side < `min_width`, default 1000) are replaced by the original fetched from Muse's image viewer; each download reports `width`/`height` and `preview: true` if still small. `resize: {width, height, fit?, format?}` also writes an exact-size copy (`resized`). |
 | `muse_dump_dom` | `max_chars?` | element counts + transcript HTML (selector debugging) |
 | `muse_close` | – | closes the browser (disconnect-only if CDP-attached) |
 
@@ -152,7 +152,7 @@ List them, then target any one for reading or sending:
 When asked, Muse makes media and replies with a share link (`https://muse.ai/files/<…>/….mp4|.png`).
 Extract and download them:
 
-- **MCP** — `muse_media { chat?, as_image?, which?, max_size?, baseline?, download?, dir? }`.
+- **MCP** — `muse_media { chat?, as_image?, which?, max_size?, baseline?, download?, dir?, min_width?, resize? }`.
   Returns the newest image (or `which: "all"`) as an inline **image block**, converted from webp
   to PNG and capped at `max_size` px (default 1024), so the client can look at it directly.
   It also reports `changedPct` (0–100) and `changed` for the newest image vs the previous one —

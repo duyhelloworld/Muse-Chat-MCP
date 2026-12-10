@@ -22,3 +22,7 @@ Thumbs.db
 .muse-chrome/
 .muse-profile*.launch.lock/
 .muse-profile.tabs/
+
+# hồ sơ Chrome tài khoản Muse phụ (cookie đăng nhập) — không bao giờ commit
+.muse-profile-tk*/
+.muse-profile-batch.bak-*/

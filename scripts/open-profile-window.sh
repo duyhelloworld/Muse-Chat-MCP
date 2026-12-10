@@ -10,7 +10,7 @@ P="$PWD/.muse-profile"; PORT=9333
 [ "$1" = batch ] && { P="$PWD/.muse-profile-batch"; PORT=${MUSE_CDP_PORT:-9334}; }
 echo "Tắt mọi muse-server + Chrome đang giữ $P …"
 pkill -f "muse-server.mjs" 2>/dev/null
-pkill -f -- "--user-data-dir=$P" 2>/dev/null
+pkill -f -- "--user-data-dir=$P( |$)" 2>/dev/null
 sleep 2
 # Cờ khoá cookie PHẢI giống driver (mock keychain), không thì mất đăng nhập Meta
 open -n -a "/Applications/Google Chrome.app" --args \

@@ -1030,6 +1030,7 @@ class MuseDriver {
     const all = [...new Set(items.flatMap((m) => m.urls))]
     const videoCount = items.reduce((n, m) => n + m.videos, 0)
     const result = { items, urls: all, count: all.length, videoCount, threadUrl: p.url() }
+    if (download && all.some((u) => u.startsWith('muse-video:') && !this._originals.has(u))) await this._openVideos(p)
     if (download && all.length) result.downloads = await this._downloadMedia(all, dir, { minWidth, resize })
     if (images) Object.assign(result, await this._mediaImages(all, { maxSize, which, baseline }))
     return result
@@ -1074,6 +1075,53 @@ class MuseDriver {
     }
   }
 
+  /**
+   * Open the viewer of every "Open animated video" tile in the assistant messages and keep the full mp4 bytes under
+   * the tile key muse-video:<name> (see _scanMedia). The viewer's <video> is the largest one outside any message.
+   */
+  async _openVideos(p) {
+    const tiles = p.locator(`${SELECTORS.assistant} [aria-label^="Open animated video"]`)
+    const n = await tiles.count().catch(() => 0)
+    for (let k = 0; k < n; k++) {
+      const key = 'muse-video:' + ((await tiles.nth(k).getAttribute('aria-label').catch(() => '')) || '').replace(/^Open animated video\s*/, '').trim()
+      if (this._originals.has(key)) continue
+      const before = await p.evaluate(() => [...document.querySelectorAll('video')].map((v) => v.currentSrc || v.src)).catch(() => [])
+      const clicked = await tiles.nth(k).click({ timeout: 5000 }).then(() => true, (e) => { log('openVideos click failed:', e && e.message && e.message.split('\n')[0]); return false })
+      if (!clicked) continue
+      let src = null
+      for (let t = 0; t < 40 && !src; t++) {
+        await sleep(500)
+        src = await p.evaluate((old) => {
+          const v = [...document.querySelectorAll('video')]
+            .filter((x) => !x.closest('[data-message-role]') && x.videoWidth > 0 && !old.includes(x.currentSrc || x.src))
+            .sort((a, b) => b.videoWidth * b.videoHeight - a.videoWidth * a.videoHeight)[0]
+          return v ? v.currentSrc || v.src : null
+        }, before).catch(() => null)
+      }
+      if (src) {
+        try {
+          const got = await this._fetchBytesIn(p, src)
+          this._originals.set(key, { buf: got.buf, mime: got.mime || 'video/mp4' })
+          while (this._originals.size > 24) this._originals.delete(this._originals.keys().next().value)
+        } catch (e) { log('openVideos fetch failed:', e && e.message) }
+      } else log('openVideos: viewer showed no video for', key)
+      await p.keyboard.press('Escape').catch(() => {})
+      await sleep(400)
+    }
+  }
+
+  /** Fetch a blob/http URL's bytes inside page p (blob URLs only resolve in the tab that created them). */
+  async _fetchBytesIn(p, u) {
+    const r = await p.evaluate(async (url) => {
+      const res = await fetch(url)
+      const bytes = new Uint8Array(await res.arrayBuffer())
+      let s = ''
+      for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000))
+      return { mime: res.headers.get('content-type') || '', b64: btoa(s) }
+    }, u)
+    return { buf: Buffer.from(r.b64, 'base64'), mime: r.mime }
+  }
+
   _scanMedia(p) {
     return p.locator(SELECTORS.message).evaluateAll((els) =>
       els
@@ -1085,7 +1133,14 @@ class MuseDriver {
               .filter((u) => u && /^(https?:|blob:)/i.test(u)),
           )]
           const text = (el.innerText || '').replace(/^(You:|User message:|Assistant message:)\s*/i, '').replace(/\s+/g, ' ').trim()
-          const videos = el.querySelectorAll('video[src], video source[src]').length
+          // Since 2026-12-11 a generated video is only a tile button "Open animated video <name>.mp4" in the thread; the
+          // <video> exists only inside the viewer (outside the message). Key each tile as muse-video:<name> so it is
+          // counted and downloaded (_openVideos fetches the mp4 through the viewer). The animated "Muse avatar" is a
+          // <video> too, but it is not inside a message.
+          const tiles = [...el.querySelectorAll('[aria-label^="Open animated video"]')]
+            .map((b) => 'muse-video:' + (b.getAttribute('aria-label') || '').replace(/^Open animated video\s*/, '').trim())
+          urls.push(...tiles.filter((k) => !urls.includes(k)))
+          const videos = el.querySelectorAll('video[src], video source[src]').length + tiles.length
           return { index, role, text: text.slice(0, 120), urls, videos }
         })
         .filter((m) => m.urls.length),

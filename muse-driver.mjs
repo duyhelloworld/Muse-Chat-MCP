@@ -49,6 +49,13 @@ export const SELECTORS = {
   approvalStack: '[data-hatch-composer-approval-stack]',
 }
 
+// Muse labels its media tiles in the ACCOUNT's language (tk3 is Vietnamese, 2026-12-13: the driver matched only the
+// English label, counted 0 videos on a thread that had 2, and run.py waited 30 min then died). Match every known one.
+const VIDEO_TILE_PREFIXES = ['Open animated video', 'Mở video có hoạt ảnh']
+const IMAGE_TILE_PREFIXES = ['Open generated image', 'Mở hình ảnh đã tạo', 'Mở ảnh đã tạo']
+const tileSel = (prefixes, scope = '') => prefixes.map((x) => `${scope}[aria-label^="${x}"]`).join(', ')
+const VIDEO_TILE_RE = new RegExp('^(' + VIDEO_TILE_PREFIXES.join('|') + ')\\s*')
+
 const APP_URL = process.env.MUSE_URL || 'https://muse.ai/'
 const PROFILE_DIR =
   process.env.MUSE_PROFILE_DIR || path.join(__dirname, '.muse-profile')
@@ -83,6 +90,8 @@ const CDP_PORT = Number(process.env.MUSE_CDP_PORT || portForProfile(PROFILE_DIR)
 // All muse-servers share one Chrome, so cap the tabs in that browser (each Muse tab is a ~350 MB renderer),
 // not only the tabs of one process.
 const MAX_TABS_TOTAL = Number(process.env.MUSE_MAX_TABS_TOTAL || 6)
+const LEAN = process.env.MUSE_LEAN !== '0'
+const RENDERER_LIMIT = Number(process.env.MUSE_RENDERER_LIMIT || 3)
 const LAUNCH_LOCK = `${path.resolve(PROFILE_DIR)}.launch.lock`
 const CHROME_START_TIMEOUT_MS = Number(process.env.MUSE_CHROME_START_TIMEOUT_MS || 45000)
 
@@ -222,6 +231,99 @@ const localFile = (p) => {
   return p
 }
 
+
+// ---- Machine-wide caps (2026-12-13, user: "fix giới hạn số muse server", "nổ máy vì cắn ram") -------------------
+// Every Claude session spawns its own muse-server, and the bulk shims add more (7 at once measured that day). An
+// idle server costs ~1 MB, but one ATTACHED to Chrome keeps Playwright + a CDP session alive, and every Chrome
+// profile left running costs 0.7–1.2 GB. So:
+//  - attaching needs a slot: at most MAX_SERVERS servers attached at once, the rest wait;
+//  - a server with no call for IDLE_DETACH_MS detaches and frees its slot; if then nobody holds a slot on that
+//    Chrome and it is headless, the Chrome is closed (the next call starts it again in a few seconds);
+//  - at most MAX_BROWSERS Muse Chrome profiles run at once: starting another first closes an idle headless one.
+const RUN_DIR = path.join(process.env.HOME || __dirname, '.muse-run')
+const SLOT_DIR = path.join(RUN_DIR, 'slots')
+const MAX_SERVERS = Number(process.env.MUSE_MAX_SERVERS || 3)
+const MAX_BROWSERS = Number(process.env.MUSE_MAX_BROWSERS || 2)
+const IDLE_DETACH_MS = Number(process.env.MUSE_IDLE_DETACH_MS || 240000)
+const SLOT_WAIT_MS = Number(process.env.MUSE_SLOT_WAIT_MS || 900000)
+
+/** Live slot holders: [{slot, pid, port}] (stale ones removed). */
+function slotHolders() {
+  let names = []
+  try { names = fs.readdirSync(SLOT_DIR) } catch {}
+  const out = []
+  for (const n of names) {
+    const f = path.join(SLOT_DIR, n)
+    let j = null
+    try { j = JSON.parse(fs.readFileSync(f, 'utf8')) } catch {}
+    if (!j || !pidAlive(j.pid)) { fs.rmSync(f, { force: true }); continue }
+    out.push({ slot: n, ...j })
+  }
+  return out
+}
+
+/** Take a slot (wait while all MAX_SERVERS are held). Returns the slot file. */
+async function acquireSlot(port) {
+  fs.mkdirSync(SLOT_DIR, { recursive: true })
+  const deadline = Date.now() + SLOT_WAIT_MS
+  for (;;) {
+    const mine = slotHolders().find((h) => h.pid === process.pid)
+    if (mine) return path.join(SLOT_DIR, mine.slot)
+    for (let i = 0; i < MAX_SERVERS; i++) {
+      const f = path.join(SLOT_DIR, `slot-${i}.json`)
+      try {
+        fs.writeFileSync(f, JSON.stringify({ pid: process.pid, port, at: Date.now() }), { flag: 'wx' }) // atomic: fails if taken
+        return f
+      } catch (e) { if (e.code !== 'EEXIST') throw e }
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`muse: ${MAX_SERVERS} muse-server(s) already use Chrome (MUSE_MAX_SERVERS); waited ${Math.round(SLOT_WAIT_MS / 60000)} min. ` +
+        `Holders: ${slotHolders().map((h) => h.pid).join(', ')}`)
+    }
+    await sleep(2000)
+    slotHolders() // drops slots of dead processes
+  }
+}
+
+/** Main processes of every Muse Chrome on this machine: [{pid, port, headless, profile}]. */
+function museChromes() {
+  let out = ''
+  try { out = execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', maxBuffer: 16 << 20 }) } catch { return [] }
+  const root = `--user-data-dir=${path.join(__dirname, '.muse-profile')}`
+  return out.split('\n').flatMap((line) => {
+    const m = line.match(/^\s*(\d+)\s+(.*)$/)
+    if (!m || !m[2].includes(root) || /Helper|crashpad/i.test(m[2])) return []
+    const port = (m[2].match(/--remote-debugging-port=(\d+)/) || [])[1]
+    if (!port) return []
+    return [{ pid: Number(m[1]), port: Number(port), headless: /--headless/.test(m[2]), profile: (m[2].match(/--user-data-dir=(\S+)/) || [])[1] }]
+  })
+}
+
+/** Close a Muse Chrome nobody is attached to (headless only: a headed one is the user's VPN window). */
+async function closeIdleChrome(c) {
+  if (!c.headless || slotHolders().some((h) => h.port === c.port && h.pid !== process.pid)) return false
+  try {
+    const { chromium } = await import('playwright-core')
+    const b = await chromium.connectOverCDP(`http://127.0.0.1:${c.port}`, { timeout: 5000 })
+    const s = await b.newBrowserCDPSession()
+    await s.send('Browser.close').catch(() => {})
+  } catch { try { process.kill(c.pid, 'SIGTERM') } catch {} }
+  return true
+}
+
+/** Before starting a Chrome for a new profile: keep at most MAX_BROWSERS running. */
+async function makeRoomForBrowser(port) {
+  const deadline = Date.now() + SLOT_WAIT_MS
+  for (;;) {
+    const others = museChromes().filter((c) => c.port !== port)
+    if (others.length < MAX_BROWSERS) return
+    for (const c of others) if (await closeIdleChrome(c)) { await sleep(1500); break }
+    if (museChromes().filter((c) => c.port !== port).length < MAX_BROWSERS) return
+    if (Date.now() > deadline) throw new Error(`muse: ${MAX_BROWSERS} Muse Chrome profiles already busy (MUSE_MAX_BROWSERS)`)
+    await sleep(5000)
+  }
+}
+
 class MuseDriver {
   constructor() {
     /** preview blob URL -> {buf, mime} of the original fetched from the image viewer (capped, oldest dropped). */
@@ -237,6 +339,9 @@ class MuseDriver {
     this._waiters = []
     this._launching = null
     this.headless = HEADLESS
+    this._busy = 0
+    this._slot = null
+    this._detachTimer = null
   }
 
   /** The tab of the current call (inside _serial), else the one the latest call used. */
@@ -251,14 +356,41 @@ class MuseDriver {
    * none idle a new tab opens, up to MAX_TABS per process, after which calls wait their turn.
    */
   async _serial(fn, prefer) {
-    await this.launch()
-    const page = await this._acquire(prefer)
+    this._busy++
+    clearTimeout(this._detachTimer)
     try {
-      return await this._tab.run(page, fn)
+      await this.launch()
+      const page = await this._acquire(prefer)
+      try {
+        return await this._tab.run(page, fn)
+      } finally {
+        this._lastPage = page
+        this._release(page)
+      }
     } finally {
-      this._lastPage = page
-      this._release(page)
+      this._busy--
+      this._scheduleDetach()
     }
+  }
+
+  _scheduleDetach() {
+    clearTimeout(this._detachTimer)
+    if (this._busy) return
+    this._detachTimer = setTimeout(() => { if (!this._busy) this._detach().catch(() => {}) }, IDLE_DETACH_MS)
+    this._detachTimer.unref?.()
+  }
+
+  /** Idle: close our tabs, disconnect, free the slot; close the Chrome too when nobody else uses it. */
+  async _detach() {
+    await this.close()
+    this._releaseSlot()
+    const c = museChromes().find((x) => x.port === CDP_PORT)
+    if (c && !process.env.MUSE_CDP) await closeIdleChrome(c)
+  }
+
+  _releaseSlot() {
+    if (this._slot) { try { fs.rmSync(this._slot, { force: true }) } catch {} }
+    this._slot = null
   }
 
   async _acquire(prefer) {
@@ -391,6 +523,7 @@ class MuseDriver {
   async launch() {
     this._registerTab(null) // announce: this process records its tabs (see _reapOrphanTabs)
     if (this.isRunning()) return
+    if (!this._slot) this._slot = await acquireSlot(CDP_PORT)
     if (!this._launching) this._launching = this._launch().finally(() => { this._launching = null })
     return this._launching
   }
@@ -421,6 +554,7 @@ class MuseDriver {
       return
     } catch { /* nobody has: start it */ }
 
+    await makeRoomForBrowser(CDP_PORT) // outside the launch lock: this may wait minutes
     await withLaunchLock(async () => {
       try { await attach(url); return } catch { /* another server may have started it while we waited for the lock */ }
       await this._startChrome(attach, url)
@@ -462,7 +596,18 @@ class MuseDriver {
       '--use-mock-keychain',
       '--password-store=basic',
       '--disable-blink-features=AutomationControlled',
-      '--disable-features=Translate,OptimizationGuideModelDownloading',
+      // LEAN (2026-12-13, measured on a copy of the batch profile, 3 muse.ai tabs headless: 1226 MB / 10 processes →
+      // 771 MB / 7, login kept): one renderer per tab instead of per site, no GPU process, no background downloads.
+      // chrome-headless-shell / Lightpanda / Firefox were ruled out: logged out (older build than the profile) or
+      // no extensions (VPN) or cannot run Muse. MUSE_LEAN=0 restores the old flags.
+      ...(LEAN ? [
+        '--disable-features=Translate,OptimizationGuideModelDownloading,IsolateOrigins,site-per-process,MediaRouter,AutofillServerCommunication',
+        '--disable-site-isolation-trials',
+        `--renderer-process-limit=${RENDERER_LIMIT}`,
+        '--disable-gpu', '--disable-software-rasterizer',
+        '--disable-component-update', '--disable-background-networking', '--disable-sync', '--disable-default-apps',
+        '--mute-audio', '--metrics-recording-only', '--js-flags=--max-old-space-size=768',
+      ] : ['--disable-features=Translate,OptimizationGuideModelDownloading']),
       // calls run in background tabs: keep them at full speed
       '--disable-background-timer-throttling',
       '--disable-backgrounding-occluded-windows',
@@ -1041,7 +1186,7 @@ class MuseDriver {
    * message (new blob URL), then close it. Muse 2026-12-10: originals load only through the viewer.
    */
   async _openOriginals(p, minWidth) {
-    const buttons = p.locator(`${SELECTORS.assistant} [aria-label^="Open generated image"]`)
+    const buttons = p.locator(tileSel(IMAGE_TILE_PREFIXES, `${SELECTORS.assistant} `))
     const n = await buttons.count().catch(() => 0)
     for (let k = 0; k < n; k++) {
       // The tile inside the button is the preview: its blob URL is the key the scan/download will ask for.
@@ -1080,10 +1225,10 @@ class MuseDriver {
    * the tile key muse-video:<name> (see _scanMedia). The viewer's <video> is the largest one outside any message.
    */
   async _openVideos(p) {
-    const tiles = p.locator(`${SELECTORS.assistant} [aria-label^="Open animated video"]`)
+    const tiles = p.locator(tileSel(VIDEO_TILE_PREFIXES, `${SELECTORS.assistant} `))
     const n = await tiles.count().catch(() => 0)
     for (let k = 0; k < n; k++) {
-      const key = 'muse-video:' + ((await tiles.nth(k).getAttribute('aria-label').catch(() => '')) || '').replace(/^Open animated video\s*/, '').trim()
+      const key = 'muse-video:' + ((await tiles.nth(k).getAttribute('aria-label').catch(() => '')) || '').replace(VIDEO_TILE_RE, '').trim()
       if (this._originals.has(key)) continue
       const before = await p.evaluate(() => [...document.querySelectorAll('video')].map((v) => v.currentSrc || v.src)).catch(() => [])
       const clicked = await tiles.nth(k).click({ timeout: 5000 }).then(() => true, (e) => { log('openVideos click failed:', e && e.message && e.message.split('\n')[0]); return false })
@@ -1123,7 +1268,7 @@ class MuseDriver {
   }
 
   _scanMedia(p) {
-    return p.locator(SELECTORS.message).evaluateAll((els) =>
+    return p.locator(SELECTORS.message).evaluateAll((els, vpre) =>
       els
         .map((el, index) => {
           const role = el.getAttribute('data-message-role') || ''
@@ -1137,13 +1282,14 @@ class MuseDriver {
           // <video> exists only inside the viewer (outside the message). Key each tile as muse-video:<name> so it is
           // counted and downloaded (_openVideos fetches the mp4 through the viewer). The animated "Muse avatar" is a
           // <video> too, but it is not inside a message.
-          const tiles = [...el.querySelectorAll('[aria-label^="Open animated video"]')]
-            .map((b) => 'muse-video:' + (b.getAttribute('aria-label') || '').replace(/^Open animated video\s*/, '').trim())
+          const tiles = [...el.querySelectorAll(vpre.map((x) => `[aria-label^="${x}"]`).join(', '))]
+            .map((b) => { const l = b.getAttribute('aria-label') || ''; const x = vpre.find((y) => l.startsWith(y)) || ''; return 'muse-video:' + l.slice(x.length).trim() })
           urls.push(...tiles.filter((k) => !urls.includes(k)))
           const videos = el.querySelectorAll('video[src], video source[src]').length + tiles.length
           return { index, role, text: text.slice(0, 120), urls, videos }
         })
         .filter((m) => m.urls.length),
+      VIDEO_TILE_PREFIXES,
     )
   }
 
@@ -1310,4 +1456,5 @@ class MuseDriver {
 }
 
 export const driver = new MuseDriver()
+process.on('exit', () => driver._releaseSlot()) // a dead pid's slot is reclaimed anyway; this frees it at once
 export default driver
